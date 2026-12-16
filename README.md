@@ -1,4 +1,4 @@
-﻿# Orders Service
+# Orders Service
 
 Microservice de gestion des commandes de la plateforme e-commerce (projet Microservice-oriented Architectures, Master DSBD, FSBM, Université Hassan II de Casablanca).
 
