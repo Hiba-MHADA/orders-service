@@ -105,6 +105,7 @@ POST /api/orders
 
 Hiba Mhada, Master Big Data & Data Science, FSBM, Université Hassan II de Casablanca.
 
+
 ## Déploiement Kubernetes (LAB 7)
 
 Les manifestes sont dans le dossier `k8s/`.
@@ -114,13 +115,17 @@ Les manifestes sont dans le dossier `k8s/`.
 | `deployment.yaml` | Deployment `orders-deployment` : 3 réplicas, sondes `/health`, requests/limits CPU et mémoire |
 | `service.yaml` | Service `ClusterIP` `orders-service` (port 8084), accessible uniquement dans le cluster |
 | `nginx.conf` | Configuration NGINX : répartition pondérée (weights 5, 3 et 2) entre les 3 réplicas |
-| `nginx.yaml` | ConfigMap, Deployment et Service pour déployer NGINX comme load balancer |
+| `nginx-deployment.yaml` | Deployment NGINX (image officielle, `nginx.conf` monté depuis un ConfigMap) |
+| `nginx-service.yaml` | Service `ClusterIP` donnant accès à NGINX |
+
 ### Déployer
 
 ```bash
 kubectl apply -f k8s/deployment.yaml
 kubectl apply -f k8s/service.yaml
-kubectl apply -f k8s/nginx.yaml
+kubectl create configmap nginx-config --from-file=nginx.conf=k8s/nginx.conf
+kubectl apply -f k8s/nginx-deployment.yaml
+kubectl apply -f k8s/nginx-service.yaml
 kubectl get pods -o wide
 ```
 
@@ -132,6 +137,7 @@ curl -i http://localhost:18080/health
 ```
 
 L'en-tête `X-Upstream` indique le Pod qui a répondu.
+
 ### Tolérance aux pannes
 
-Si un Pod est supprimé, Kubernetes en recrée un automatiquement pour revenir à 3 réplicas. Le nouveau Pod a une nouvelle IP : il faut la reporter dans `nginx.conf` et `nginx.yaml`, puis lancer `kubectl rollout restart deployment nginx-orders`.
+Si un Pod est supprimé, Kubernetes en recrée un automatiquement pour revenir à 3 réplicas. Le nouveau Pod a une nouvelle IP : il faut la reporter dans `nginx.conf`, recréer le ConfigMap, puis lancer `kubectl rollout restart deployment nginx-orders`.
