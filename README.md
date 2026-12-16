@@ -26,8 +26,6 @@ orders-service/
 
 ## Configuration
 
-Variables d'environnement :
-
 | Variable       | Valeur par défaut       | Description              |
 |----------------|-------------------------|--------------------------|
 | `CATALOG_URL`  | `http://localhost:8082` | URL du service Catalog   |
@@ -54,14 +52,14 @@ Image publiée sur Docker Hub : `hibamhada/orders-service:1.0`
 
 ## API
 
-| Méthode | Endpoint                  | Description                                    |
-|---------|---------------------------|------------------------------------------------|
-| GET     | `/health`                 | État du service                                |
-| GET     | `/api/orders?userId=...`  | Liste des commandes d'un utilisateur           |
-| GET     | `/api/orders/{id}`        | Détail d'une commande                          |
-| POST    | `/api/orders`             | Création d'une commande                        |
-| PATCH   | `/api/orders/{id}/status` | Changement de statut (transitions contrôlées)  |
-| POST    | `/api/orders/{id}/cancel` | Annulation d'une commande                      |
+| Méthode | Endpoint                  | Description                                   |
+|---------|---------------------------|-----------------------------------------------|
+| GET     | `/health`                 | État du service                               |
+| GET     | `/api/orders?userId=...`  | Liste des commandes d'un utilisateur          |
+| GET     | `/api/orders/{id}`        | Détail d'une commande                         |
+| POST    | `/api/orders`             | Création d'une commande                       |
+| PATCH   | `/api/orders/{id}/status` | Changement de statut (transitions contrôlées) |
+| POST    | `/api/orders/{id}/cancel` | Annulation d'une commande                     |
 
 ### Exemple : créer une commande
 
@@ -80,33 +78,15 @@ POST /api/orders
 }
 ```
 
-Réponse `201 Created` :
-
-```json
-{
-  "id": "...",
-  "userId": "user-1",
-  "customer": { "name": "Hiba Mhada", "address": "12 Rue Exemple", "city": "Casablanca" },
-  "shippingAddress": "12 Rue Exemple, Casablanca",
-  "items": [ { "productId": 1, "name": "...", "quantity": 2, "price": 0.0 } ],
-  "total": 0.0,
-  "status": "PENDING_PAYMENT",
-  "createdAt": "..."
-}
-```
-
 ## Règles métier
 
-- Les **prix et noms** des produits viennent toujours de Catalog, jamais du client. Les formats de prix v1 (nombre) et v2 (`{"amount": ..., "currency": ...}`) sont acceptés.
+- Les **prix et noms** des produits viennent toujours de Catalog, jamais du client.
 - Les lignes portant sur le même produit sont **regroupées** avant la réservation du stock.
-- Le stock est **réservé** à la création de la commande et **libéré** en cas d'échec d'enregistrement ou d'annulation.
-- Une commande est créée avec le statut `PENDING_PAYMENT`. Les changements de statut suivent une table de transitions ; une transition interdite renvoie `409`.
-- L'**annulation** n'est possible que pour une commande `PENDING_PAYMENT` ou `PAID`. Elle est refusée si l'expédition est déjà partie, et le changement de statut est atomique pour éviter une double libération du stock.
-- Passer au statut `CANCELLED` par `PATCH` applique la même logique que `POST .../cancel`.
+- Le stock est **réservé** à la création de la commande et **libéré** en cas d'échec ou d'annulation.
+- Une commande est créée avec le statut `PENDING_PAYMENT`. Une transition de statut interdite renvoie `409`.
+- L'**annulation** n'est possible que pour une commande `PENDING_PAYMENT` ou `PAID`, et elle est refusée si l'expédition est déjà partie.
 
 ## Format des erreurs
-
-Toutes les erreurs ont le même format :
 
 ```json
 { "error": "not_found", "message": "Order not found" }
