@@ -7,7 +7,7 @@ data:
     events {}
     http {
         upstream orders_backend {
-            server 10.244.0.5:8084 weight=5;
+            server 10.244.0.9:8084 weight=5;
             server 10.244.0.6:8084 weight=3;
             server 10.244.0.7:8084 weight=2;
         }
