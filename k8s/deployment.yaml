@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: orders
-          image: hibamhada/orders-service:1.0
+          image: hibamhada/orders-service:1.1
           ports:
             - containerPort: 8084
           env:
@@ -24,11 +24,10 @@ spec:
               value: "http://catalog-service:8082"
             - name: SHIPPING_URL
               value: "http://shipping-service:8086"
-            - name: DB_PATH
-              value: "/data/orders.db"
-          volumeMounts:
-            - name: data
-              mountPath: /data
+            - name: PAYMENTS_URL
+              value: "http://payments-service:8085"
+            - name: DATABASE_URL
+              value: "postgresql://orders:orders123@orders-postgres:5432/ordersdb"
           readinessProbe:
             httpGet:
               path: /health
@@ -48,6 +47,3 @@ spec:
             limits:
               cpu: "500m"
               memory: "256Mi"
-      volumes:
-        - name: data
-          emptyDir: {}
