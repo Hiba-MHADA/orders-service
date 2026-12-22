@@ -1,16 +1,18 @@
 import json
 import os
-import sqlite3
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import List, Optional
 
 import httpx
+import psycopg2
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from psycopg2.extras import Json, RealDictCursor
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -18,7 +20,10 @@ import inventory_client
 
 CATALOG_URL = os.getenv("CATALOG_URL", "http://localhost:8082")
 SHIPPING_URL = os.getenv("SHIPPING_URL", "http://localhost:8086")
-DB_PATH = os.getenv("DB_PATH", "orders.db")
+PAYMENTS_URL = os.getenv("PAYMENTS_URL", "http://localhost:8085")
+DATABASE_URL = os.getenv(
+    "DATABASE_URL", "postgresql://orders:orders123@localhost:5432/ordersdb"
+)
 
 app = FastAPI(title="Orders Service")
 app.add_middleware(
@@ -63,41 +68,62 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     )
 
 
-# ---------- Base de données ----------
+# ---------- Base de données (PostgreSQL) ----------
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    """Ouvre une connexion, fournit un curseur, commit / rollback automatique."""
+    conn = psycopg2.connect(DATABASE_URL)
     try:
         with conn:  # commit / rollback
-            yield conn
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                yield cur
     finally:
         conn.close()
 
 
-with db() as c:
-    c.execute(
-        """CREATE TABLE IF NOT EXISTS orders (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            customer TEXT NOT NULL,
-            items TEXT NOT NULL,
-            total REAL NOT NULL,
-            status TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )"""
-    )
+def init_db(retries: int = 30, delay: float = 2.0) -> None:
+    """Crée la table au démarrage. Réessaie si PostgreSQL n'est pas encore prêt
+    (cas fréquent dans Docker Compose ou Kubernetes)."""
+    for attempt in range(retries):
+        try:
+            with db() as c:
+                c.execute(
+                    """CREATE TABLE IF NOT EXISTS orders (
+                        id         TEXT PRIMARY KEY,
+                        user_id    TEXT NOT NULL,
+                        customer   JSONB NOT NULL,
+                        items      JSONB NOT NULL,
+                        total      NUMERIC(12, 2) NOT NULL,
+                        status     TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )"""
+                )
+                c.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_orders_user ON orders (user_id)"
+                )
+            return
+        except psycopg2.OperationalError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay)
+
+
+init_db()
+
+
+def as_json(value):
+    return json.loads(value) if isinstance(value, str) else value
 
 
 def to_dict(row):
-    customer = json.loads(row["customer"])
+    customer = as_json(row["customer"])
     return {
         "id": row["id"],
         "userId": row["user_id"],
         "customer": customer,
         "shippingAddress": f'{customer.get("address", "")}, {customer.get("city", "")}'.strip(", "),
-        "items": json.loads(row["items"]),
-        "total": row["total"],
+        "items": as_json(row["items"]),
+        "total": float(row["total"]),
         "status": row["status"],
         "createdAt": row["created_at"],
     }
@@ -105,7 +131,8 @@ def to_dict(row):
 
 def get_row(order_id: str):
     with db() as c:
-        row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        c.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
+        row = c.fetchone()
     if not row:
         raise HTTPException(404, "Order not found")
     return row
@@ -114,11 +141,11 @@ def get_row(order_id: str):
 def set_status_if(order_id: str, expected: str, new: str) -> bool:
     """Changement de statut atomique : n'applique que si le statut est celui attendu."""
     with db() as c:
-        cur = c.execute(
-            "UPDATE orders SET status = ? WHERE id = ? AND status = ?",
+        c.execute(
+            "UPDATE orders SET status = %s WHERE id = %s AND status = %s",
             (new, order_id, expected),
         )
-        return cur.rowcount == 1
+        return c.rowcount == 1
 
 
 # ---------- Modèles ----------
@@ -218,6 +245,17 @@ def cancel_shipment_best_effort(shipment: dict) -> None:
         pass
 
 
+def refund_payment(order_id: str) -> None:
+    """Compensation de la Saga : rembourse le paiement de la commande.
+    L'endpoint de Payments est idempotent, on peut donc le rappeler sans risque."""
+    try:
+        r = httpx.post(f"{PAYMENTS_URL}/api/payments/order/{order_id}/refund", timeout=5)
+    except httpx.RequestError:
+        raise HTTPException(503, "Payments service unavailable")
+    if r.status_code != 200:
+        raise HTTPException(502, "Payments service could not refund the order")
+
+
 # ---------- Annulation (logique unique, utilisée par /cancel et par PATCH CANCELLED) ----------
 def do_cancel(order_id: str) -> dict:
     row = get_row(order_id)
@@ -237,9 +275,17 @@ def do_cancel(order_id: str) -> dict:
     if not set_status_if(order_id, previous, "CANCELLED"):
         raise HTTPException(409, "Order status changed, please retry")
 
+    # Saga : une commande déjà payée doit être remboursée avant de libérer le stock.
+    if previous == "PAID":
+        try:
+            refund_payment(order_id)
+        except HTTPException:
+            set_status_if(order_id, "CANCELLED", previous)
+            raise
+
     items = [
         {"productId": i["productId"], "quantity": i["quantity"]}
-        for i in json.loads(row["items"])
+        for i in as_json(row["items"])
     ]
     try:
         released = inventory_call("release", items)
@@ -263,10 +309,11 @@ def health():
 @app.get("/api/orders")
 def list_orders(userId: str = Query(..., min_length=1)):
     with db() as c:
-        rows = c.execute(
-            "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC",
+        c.execute(
+            "SELECT * FROM orders WHERE user_id = %s ORDER BY created_at DESC",
             (userId,),
-        ).fetchall()
+        )
+        rows = c.fetchall()
     return [to_dict(r) for r in rows]
 
 
@@ -307,9 +354,11 @@ def create_order(body: OrderCreate):
     try:
         with db() as c:
             c.execute(
-                "INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (order_id, body.userId, body.customer.model_dump_json(),
-                 json.dumps(items), round(total, 2), "PENDING_PAYMENT", now),
+                """INSERT INTO orders
+                   (id, user_id, customer, items, total, status, created_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                (order_id, body.userId, Json(body.customer.model_dump()),
+                 Json(items), round(total, 2), "PENDING_PAYMENT", now),
             )
     except Exception:
         try:
