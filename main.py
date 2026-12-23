@@ -1,4 +1,6 @@
+import atexit
 import json
+import logging
 import os
 import time
 import uuid
@@ -8,6 +10,7 @@ from typing import List, Optional
 
 import httpx
 import psycopg2
+from confluent_kafka import Producer
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,12 +21,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import inventory_client
 
+log = logging.getLogger("orders")
+
 CATALOG_URL = os.getenv("CATALOG_URL", "http://localhost:8082")
 SHIPPING_URL = os.getenv("SHIPPING_URL", "http://localhost:8086")
 PAYMENTS_URL = os.getenv("PAYMENTS_URL", "http://localhost:8085")
 DATABASE_URL = os.getenv(
     "DATABASE_URL", "postgresql://orders:orders123@localhost:5432/ordersdb"
 )
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "orders.events")
 
 app = FastAPI(title="Orders Service")
 app.add_middleware(
@@ -146,6 +153,60 @@ def set_status_if(order_id: str, expected: str, new: str) -> bool:
             (new, order_id, expected),
         )
         return c.rowcount == 1
+
+
+# ---------- Événements Kafka (alimentent le Read Model du dashboard) ----------
+_producer = None
+
+
+def get_producer() -> Producer:
+    global _producer
+    if _producer is None:
+        _producer = Producer(
+            {
+                "bootstrap.servers": KAFKA_BOOTSTRAP,
+                "client.id": "orders-service",
+                "message.timeout.ms": 5000,
+            }
+        )
+    return _producer
+
+
+def _delivery_report(err, msg):
+    if err is not None:
+        log.warning("Kafka: livraison échouée pour %s : %s", msg.key(), err)
+
+
+def publish_event(event_type: str, order: dict, previous_status: Optional[str] = None) -> None:
+    """Publie un événement une fois le changement validé en base.
+    Best effort : si Kafka est indisponible, la commande n'est pas affectée."""
+    try:
+        event = {
+            "eventType": event_type,
+            "orderId": order["id"],
+            "userId": order["userId"],
+            "status": order["status"],
+            "previousStatus": previous_status,
+            "total": order["total"],
+            "items": order["items"],
+            "occurredAt": datetime.now(timezone.utc).isoformat(),
+        }
+        producer = get_producer()
+        producer.produce(
+            KAFKA_TOPIC,
+            key=order["id"],
+            value=json.dumps(event),
+            callback=_delivery_report,
+        )
+        producer.poll(0)
+    except Exception as exc:
+        log.warning("Kafka: événement %s non publié : %s", event_type, exc)
+
+
+@atexit.register
+def _flush_producer():
+    if _producer is not None:
+        _producer.flush(5)
 
 
 # ---------- Modèles ----------
@@ -297,7 +358,9 @@ def do_cancel(order_id: str) -> dict:
         raise HTTPException(502, "Could not release stock, order not cancelled")
 
     cancel_shipment_best_effort(shipment)
-    return to_dict(get_row(order_id))
+    order = to_dict(get_row(order_id))
+    publish_event("ORDER_CANCELLED", order, previous_status=previous)
+    return order
 
 
 # ---------- Endpoints ----------
@@ -366,7 +429,10 @@ def create_order(body: OrderCreate):
         except HTTPException:
             pass
         raise HTTPException(500, "Could not save order")
-    return to_dict(get_row(order_id))
+
+    order = to_dict(get_row(order_id))
+    publish_event("ORDER_CREATED", order)
+    return order
 
 
 @app.patch("/api/orders/{order_id}/status")
@@ -380,11 +446,15 @@ def update_status(order_id: str, body: StatusUpdate):
         return do_cancel(order_id)
 
     row = get_row(order_id)
-    if new not in TRANSITIONS.get(row["status"], set()):
-        raise HTTPException(409, f"Transition {row['status']} -> {new} not allowed")
-    if not set_status_if(order_id, row["status"], new):
+    previous = row["status"]
+    if new not in TRANSITIONS.get(previous, set()):
+        raise HTTPException(409, f"Transition {previous} -> {new} not allowed")
+    if not set_status_if(order_id, previous, new):
         raise HTTPException(409, "Order status changed, please retry")
-    return to_dict(get_row(order_id))
+
+    order = to_dict(get_row(order_id))
+    publish_event("ORDER_STATUS_CHANGED", order, previous_status=previous)
+    return order
 
 
 @app.post("/api/orders/{order_id}/cancel")

@@ -4,3 +4,4 @@ httpx
 grpcio
 grpcio-tools
 psycopg2-binary
+confluent-kafka
