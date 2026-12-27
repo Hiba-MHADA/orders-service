@@ -13,9 +13,13 @@ spec:
       labels:
         app: orders
     spec:
+      volumes:
+        - name: mtls
+          secret:
+            secretName: orders-mtls
       containers:
         - name: orders
-          image: hibamhada/orders-service:1.3
+          image: hibamhada/orders-service:1.4
           ports:
             - containerPort: 8084
           env:
@@ -24,7 +28,7 @@ spec:
             - name: SHIPPING_URL
               value: "http://shipping-service:8086"
             - name: PAYMENTS_URL
-              value: "http://payments-service:8085"
+              value: "https://payments-service:8085"
             - name: DATABASE_URL
               value: "postgresql://orders:orders123@orders-postgres:5432/ordersdb"
             - name: JWT_KEY
@@ -32,6 +36,16 @@ spec:
                 secretKeyRef:
                   name: orders-jwt
                   key: JWT_KEY
+            - name: MTLS_CA
+              value: /etc/mtls/ca.crt
+            - name: MTLS_CERT
+              value: /etc/mtls/orders.crt
+            - name: MTLS_KEY
+              value: /etc/mtls/orders.key
+          volumeMounts:
+            - name: mtls
+              mountPath: /etc/mtls
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /health

@@ -2,6 +2,7 @@ import atexit
 import json
 import logging
 import os
+import ssl
 import time
 import uuid
 from contextlib import contextmanager
@@ -309,11 +310,22 @@ def cancel_shipment_best_effort(shipment: dict, headers: dict) -> None:
         pass
 
 
+def payments_verify():
+    if not PAYMENTS_URL.startswith('https'):
+        return True
+    try:
+        ctx = ssl.create_default_context(cafile=os.getenv('MTLS_CA'))
+        ctx.load_cert_chain(os.getenv('MTLS_CERT'), os.getenv('MTLS_KEY'))
+    except (OSError, TypeError):
+        raise HTTPException(503, 'Payments mTLS configuration error')
+    return ctx
+
+
 def refund_payment(order_id: str, headers: dict) -> None:
     """Compensation de la Saga : rembourse le paiement de la commande.
     L'endpoint de Payments est idempotent, on peut donc le rappeler sans risque."""
     try:
-        r = httpx.post(f"{PAYMENTS_URL}/api/payments/order/{order_id}/refund", headers=headers, timeout=5)
+        r = httpx.post(f"{PAYMENTS_URL}/api/payments/order/{order_id}/refund", headers=headers, timeout=5, verify=payments_verify())
     except httpx.RequestError:
         raise HTTPException(503, "Payments service unavailable")
     if r.status_code != 200:
