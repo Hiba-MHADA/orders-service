@@ -19,7 +19,7 @@ spec:
             secretName: orders-mtls
       containers:
         - name: orders
-          image: hibamhada/orders-service:1.4
+          image: hibamhada/orders-service:1.5
           ports:
             - containerPort: 8084
           env:

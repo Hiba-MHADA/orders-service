@@ -21,7 +21,7 @@ def current_user(cred: HTTPAuthorizationCredentials = Depends(bearer)) -> dict:
         raise HTTPException(401, "Invalid or expired token")
     return {
         "id": claims["sub"],
-        "role": claims.get("role", "customer"),
+        "role": str(claims.get("role", "customer")).lower(),
         "headers": {"Authorization": f"Bearer {cred.credentials}"},
     }
 
