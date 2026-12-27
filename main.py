@@ -11,7 +11,7 @@ from typing import List, Optional
 import httpx
 import psycopg2
 from confluent_kafka import Producer
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import inventory_client
+from auth import check_owner, current_user, require_admin
 
 log = logging.getLogger("orders")
 
@@ -43,6 +44,8 @@ app.add_middleware(
 # ---------- Format d'erreur commun : {"error": "...", "message": "..."} ----------
 ERROR_CODES = {
     400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
     404: "not_found",
     409: "conflict",
     500: "internal_error",
@@ -280,9 +283,9 @@ def inventory_call(action: str, items: list) -> bool:
         raise HTTPException(502, "Inventory service error")
 
 
-def get_shipment_if_any(order_id: str) -> Optional[dict]:
+def get_shipment_if_any(order_id: str, headers: dict) -> Optional[dict]:
     try:
-        r = httpx.get(f"{SHIPPING_URL}/api/shipments/order/{order_id}", timeout=5)
+        r = httpx.get(f"{SHIPPING_URL}/api/shipments/order/{order_id}", headers=headers, timeout=5)
     except httpx.RequestError:
         raise HTTPException(503, "Shipping service unavailable")
     if r.status_code == 404:
@@ -292,25 +295,25 @@ def get_shipment_if_any(order_id: str) -> Optional[dict]:
     return r.json()
 
 
-def cancel_shipment_best_effort(shipment: dict) -> None:
+def cancel_shipment_best_effort(shipment: dict, headers: dict) -> None:
     """Garde le suivi cohérent : si l'expédition est encore en préparation, on l'annule."""
     if not shipment or shipment.get("status") != "PREPARING":
         return
     try:
         httpx.patch(
             f"{SHIPPING_URL}/api/shipments/{shipment['id']}/status",
-            json={"status": "CANCELLED"},
+            json={"status": "CANCELLED"}, headers=headers,
             timeout=5,
         )
     except httpx.RequestError:
         pass
 
 
-def refund_payment(order_id: str) -> None:
+def refund_payment(order_id: str, headers: dict) -> None:
     """Compensation de la Saga : rembourse le paiement de la commande.
     L'endpoint de Payments est idempotent, on peut donc le rappeler sans risque."""
     try:
-        r = httpx.post(f"{PAYMENTS_URL}/api/payments/order/{order_id}/refund", timeout=5)
+        r = httpx.post(f"{PAYMENTS_URL}/api/payments/order/{order_id}/refund", headers=headers, timeout=5)
     except httpx.RequestError:
         raise HTTPException(503, "Payments service unavailable")
     if r.status_code != 200:
@@ -318,16 +321,17 @@ def refund_payment(order_id: str) -> None:
 
 
 # ---------- Annulation (logique unique, utilisée par /cancel et par PATCH CANCELLED) ----------
-def do_cancel(order_id: str) -> dict:
+def do_cancel(order_id: str, user: dict) -> dict:
     row = get_row(order_id)
     previous = row["status"]
+    check_owner(user, row["user_id"])
     if previous not in CANCELLABLE:
         raise HTTPException(409, f"Order in status {previous} cannot be cancelled")
 
     # Une commande payée peut déjà avoir une expédition : on refuse si elle est partie.
     shipment = None
     if previous == "PAID":
-        shipment = get_shipment_if_any(order_id)
+        shipment = get_shipment_if_any(order_id, user["headers"])
         if shipment and shipment.get("status") not in SHIPMENT_CANCELLABLE:
             raise HTTPException(409, "Cannot cancel an order that has already been shipped")
 
@@ -339,7 +343,7 @@ def do_cancel(order_id: str) -> dict:
     # Saga : une commande déjà payée doit être remboursée avant de libérer le stock.
     if previous == "PAID":
         try:
-            refund_payment(order_id)
+            refund_payment(order_id, user["headers"])
         except HTTPException:
             set_status_if(order_id, "CANCELLED", previous)
             raise
@@ -357,7 +361,7 @@ def do_cancel(order_id: str) -> dict:
         set_status_if(order_id, "CANCELLED", previous)
         raise HTTPException(502, "Could not release stock, order not cancelled")
 
-    cancel_shipment_best_effort(shipment)
+    cancel_shipment_best_effort(shipment, user["headers"])
     order = to_dict(get_row(order_id))
     publish_event("ORDER_CANCELLED", order, previous_status=previous)
     return order
@@ -370,7 +374,8 @@ def health():
 
 
 @app.get("/api/orders")
-def list_orders(userId: str = Query(..., min_length=1)):
+def list_orders(userId: str = Query(..., min_length=1), user: dict = Depends(current_user)):
+    check_owner(user, userId)
     with db() as c:
         c.execute(
             "SELECT * FROM orders WHERE user_id = %s ORDER BY created_at DESC",
@@ -381,12 +386,15 @@ def list_orders(userId: str = Query(..., min_length=1)):
 
 
 @app.get("/api/orders/{order_id}")
-def get_order(order_id: str):
-    return to_dict(get_row(order_id))
+def get_order(order_id: str, user: dict = Depends(current_user)):
+    row = get_row(order_id)
+    check_owner(user, row["user_id"])
+    return to_dict(row)
 
 
 @app.post("/api/orders", status_code=201)
-def create_order(body: OrderCreate):
+def create_order(body: OrderCreate, user: dict = Depends(current_user)):
+    check_owner(user, body.userId)
     # 0. Regrouper les lignes qui portent sur le même produit
     #    (sinon Inventory vérifie chaque ligne séparément et peut sur-réserver)
     merged = {}
@@ -436,14 +444,14 @@ def create_order(body: OrderCreate):
 
 
 @app.patch("/api/orders/{order_id}/status")
-def update_status(order_id: str, body: StatusUpdate):
+def update_status(order_id: str, body: StatusUpdate, user: dict = Depends(require_admin)):
     new = body.status.strip().upper()
     if new not in STATUSES:
         raise HTTPException(400, f"Unknown status {body.status}")
 
     # Passer à CANCELLED par PATCH doit aussi libérer le stock : même logique que /cancel
     if new == "CANCELLED":
-        return do_cancel(order_id)
+        return do_cancel(order_id, user)
 
     row = get_row(order_id)
     previous = row["status"]
@@ -458,5 +466,5 @@ def update_status(order_id: str, body: StatusUpdate):
 
 
 @app.post("/api/orders/{order_id}/cancel")
-def cancel_order(order_id: str):
-    return do_cancel(order_id)
+def cancel_order(order_id: str, user: dict = Depends(current_user)):
+    return do_cancel(order_id, user)

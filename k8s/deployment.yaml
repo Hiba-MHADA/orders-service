@@ -15,7 +15,7 @@ spec:
     spec:
       containers:
         - name: orders
-          image: hibamhada/orders-service:1.1
+          image: hibamhada/orders-service:1.3
           ports:
             - containerPort: 8084
           env:
@@ -27,6 +27,11 @@ spec:
               value: "http://payments-service:8085"
             - name: DATABASE_URL
               value: "postgresql://orders:orders123@orders-postgres:5432/ordersdb"
+            - name: JWT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: orders-jwt
+                  key: JWT_KEY
           readinessProbe:
             httpGet:
               path: /health
